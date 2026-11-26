@@ -5,8 +5,21 @@ This repository contains the CAMR implementation described in the paper.
 The default CAMR configuration enables safe `IGNORE` decisions. An ignored
 arrival never trains the current fact; when safe history is available, its
 maintenance step contains history only. For an active equivalent record with
-no retirement request, `IGNORE` eligibility is determined solely by current
-answer-token NLL <= 0.25, as specified in Section 4.2.
+no retirement request, `IGNORE` requires current answer-token NLL <= 0.25
+and a fresh greedy answer that matches the target exactly after normalization.
+
+The default replay cap is `K=8`. With sufficient history, MERGE reserves
+four uniform replay slots and selects up to four compatible targets. It uses
+Plackett–Luce sampling without replacement, applying softmax to the learned
+query–key logits of the eligible targets remaining at each draw. When a
+strict subset is sampled, the actor objective includes the sum of the
+conditional log probabilities of the draws. Unused target slots stay empty.
+
+Replay and probe filtering compares historical records with the current
+arrival. A conflicting record stays in memory and can be eligible for a later
+arrival. Explicit replacements and authoritative updates to declared
+single-valued slots retire old records. The writer's seven input features use
+only the current arrival and observed history.
 
 ## Local assets
 

@@ -25,6 +25,7 @@ def main():
     opts = parser.parse_args()
     done = read(opts.training_output / 'completed.json')
     audit = read(opts.training_output / 'audit.json')
+    replay_k = read(opts.training_output / 'run_config.json')['replay_k']
     assert done['status'] == 'complete' and done['events'] == 150000
     checkpoint = Path(done['final_checkpoint'])
     inventory = checkpoint_inventory(checkpoint, 150000, done['optimizer_steps'])
@@ -125,7 +126,7 @@ def main():
             atomic(output / 'partial_metrics.json', metrics)
     assert backend.parameter_fingerprint() == fingerprint, 'Evaluation changed the parameters'
     if backend.rank == 0:
-        result = dict(status='complete', method=plan['method'], trained_events=150000, k=4, seed=42,
+        result = dict(status='complete', method=plan['method'], trained_events=150000, k=replay_k, seed=42,
             parameter_mode='full', training_steps=done['optimizer_steps'], evaluation_training_steps=0, world_size=8,
             checkpoint=inventory, checkpoint_parameter_fingerprint=fingerprint,
             manifest_sha256=plan['manifest_sha256'], selection=plan['selection'], metrics=metrics,
@@ -140,11 +141,11 @@ def main():
             writer = csv.writer(f)
             writer.writerow(['method', 'events', 'K', 'axis', 'count', 'match_count', 'match_percent', 'exact_count', 'exact_percent'])
             for axis, values in metrics.items():
-                writer.writerow([plan['method'], 150000, 4, LABELS[axis], values['count'], values['match_count'],
+                writer.writerow([plan['method'], 150000, replay_k, LABELS[axis], values['count'], values['match_count'],
                     100 * values['match_accuracy'], values['exact_count'], 100 * values['exact_accuracy']])
-        lines = ['# WikiBigEdit 150K：CAMR 论文参考配置（K=4）全参数结果', '',
+        lines = [f'# WikiBigEdit 150K：CAMR（K={replay_k}）全参数结果', '',
             plan['selection'], '',
-            '方法：CAMR 论文参考配置（K=4），Qwen3-8B-Base 全参数，seed 42。', '',
+            f'方法为 CAMR（K={replay_k}），使用 Qwen3-8B-Base 全参数训练，种子为 42。', '',
             '主表沿用旧 100K 口径：直接问法使用预先冻结的歧义/冲突排除名单，Locality 使用每阶段 64 题的冻结面板。', '',
             '| 指标 | Match | Exact | Match 正确数 / 有效题数 |', '|---|---:|---:|---:|']
         for axis, values in metrics.items():

@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from baselines.engram_full_safety import (
-    _sample_id, _strict_duplicate, strict_mastery_match, strict_normalize_text,
+    _conflict_keys, _sample_id, _strict_duplicate, strict_mastery_match,
 )
 
 
@@ -55,7 +55,6 @@ class SafetyIndex:
         self.capacity = 16
         self.codes = np.empty((self.capacity, memory.tables), dtype=np.uint64)
         self.active = np.zeros(self.capacity, dtype=bool)
-        self.conflict_count = np.zeros(self.capacity, dtype=np.int8)
         self.groups = {}
         self.memberships = []
         self.excluded = set()
@@ -67,52 +66,25 @@ class SafetyIndex:
         capacity = max(needed, self.capacity * 2)
         codes = np.empty((capacity, self.memory.tables), dtype=np.uint64)
         active = np.zeros(capacity, dtype=bool)
-        count = np.zeros(capacity, dtype=np.int8)
-        codes[:self.n], active[:self.n], count[:self.n] = self.codes[:self.n], self.active[:self.n], self.conflict_count[:self.n]
-        self.codes, self.active, self.conflict_count, self.capacity = codes, active, count, capacity
-
-    def keys(self, row):
-        slot, fact = self.memory._slot_key(row), self.memory._fact_key(row)
-        answer = strict_normalize_text(row.get('ans'))
-        keys = []
-        if slot is not None and fact is not None:
-            keys.append((('metadata_slot', slot), (fact, answer)))
-        prompt = strict_normalize_text(row.get('update'))
-        if prompt and answer:
-            keys.append((('model_question', prompt), answer))
-        return keys
+        codes[:self.n], active[:self.n] = self.codes[:self.n], self.active[:self.n]
+        self.codes, self.active, self.capacity = codes, active, capacity
 
     def _activate(self, index):
         if self.active[index]:
             return
         self.active[index] = True
-        for key, value in self.memberships[index]:
-            group = self.groups.setdefault(key, {})
-            was_conflict = len(group) > 1
-            group.setdefault(value, set()).add(index)
-            if was_conflict:
-                self.conflict_count[index] += 1
-            elif len(group) > 1:
-                for members in group.values():
-                    for old in members:
-                        self.conflict_count[old] += 1
+        for key, value in self.memberships[index].items():
+            self.groups.setdefault(key, {}).setdefault(value, set()).add(index)
 
     def _deactivate(self, index):
         if not self.active[index]:
             return
         self.active[index] = False
-        for key, value in self.memberships[index]:
+        for key, value in self.memberships[index].items():
             group = self.groups[key]
-            was_conflict = len(group) > 1
             group[value].remove(index)
             if not group[value]:
                 del group[value]
-            if was_conflict:
-                self.conflict_count[index] -= 1
-                if len(group) <= 1:
-                    for members in group.values():
-                        for old in members:
-                            self.conflict_count[old] -= 1
             if not group:
                 del self.groups[key]
 
@@ -132,7 +104,7 @@ class SafetyIndex:
             sid = _sample_id(row)
             if len(memory._sample_index.get(sid, ())) > 1:
                 self.repeated_ids.add(sid)
-            self.memberships.append(self.keys(row))
+            self.memberships.append(_conflict_keys(memory, row))
             if not initial_bulk:
                 self.codes[index] = memory._hashes(memory._vectors[index])
             self.n += 1
@@ -149,22 +121,14 @@ class SafetyIndex:
     def snapshot(self, row, retired_ids):
         self.sync(retired_ids)
         replacement = self.memory._replacement_indices(row)
-        temporary = replacement - self.excluded
-        for index in temporary:
-            self._deactivate(index)
-        try:
-            active = self.active[:self.n].copy()
-            conflicts = (self.conflict_count[:self.n] > 0) & active
-            for key, value in self.keys(row):
-                group = self.groups.get(key, {})
-                if any(other != value for other in group):
-                    for members in group.values():
-                        if members:
-                            conflicts[np.fromiter(members, dtype=np.int64)] = True
-            return active, conflicts, replacement
-        finally:
-            for index in temporary:
-                self._activate(index)
+        active = self.active[:self.n].copy()
+        active[list(replacement)] = False
+        conflicts = np.zeros(self.n, dtype=bool)
+        for key, value in _conflict_keys(self.memory, row).items():
+            for other, members in self.groups.get(key, {}).items():
+                if other != value:
+                    conflicts[np.fromiter(members, dtype=np.int64)] = True
+        return active, conflicts & active, replacement
 
 
 def _index(memory):
@@ -222,7 +186,7 @@ def safe_query(memory, row, embedding, retired_ids=()):
         'top_similarity': candidates[0]['similarity'] if candidates else 0.0,
         'candidate_count': len(candidates), 'hash_recalled_count': len(recalled),
         'fact_mode': memory.fact_mode,
-        'equivalence_method': 'core_exact_keys_plus_strict_NFC_targets_and_global_prompt_compatibility',
+        'equivalence_method': 'core_exact_keys_plus_strict_NFC_targets_and_event_prompt_compatibility',
         'conflicting_history_ids': SortedIds(memory, np.flatnonzero(conflicts)),
         'excluded_history_ids': SortedIds(memory, np.flatnonzero(~active)),
         '_scale_state': (n, active, conflicts, ambiguous, exact, copy.deepcopy(row),

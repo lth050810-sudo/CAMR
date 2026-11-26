@@ -47,7 +47,7 @@ def arguments(output, manifest, resume=None, stop=0, stress=False):
         '--no-save-final-checkpoint' if stress else '--save-final-checkpoint',
         '--no-activation-checkpointing', '--training-loss', 'role_mean', '--training-views', '1',
         '--training-view-policy', 'accepted_only', '--history-only-loss-policy', 'follow_training_loss',
-        '--current-loss-weight', '0.5', '--replay-k', '4', '--add-replay-k', '4', '--ignore-replay-k', '4',
+        '--current-loss-weight', '0.5',
         '--ignore-behavior', 'original', '--merge-similar-k', '4', '--uniform-replay-fraction', '0.5',
         '--gamma', '0.95', '--cost-weight', '0.01', '--probe-size', '4',
         '--similarity-threshold', '0.65', '--mastery-nll', '0.25', '--retention-weight', '1.0',
@@ -60,7 +60,7 @@ def arguments(output, manifest, resume=None, stop=0, stress=False):
     args = runner.parse_args(values)
     args.trace_task = 'WikiBigEdit'
     args.trace_micro_tokens = 16384
-    args.trial_version = 'CAMR-K4-150K/v1'
+    args.trial_version = f'CAMR-K{args.replay_k}-150K/v1'
     args.method_version = 'CAMR'
     args.external_final_evaluation = True
     return args
@@ -92,7 +92,7 @@ def main():
     backend = WikiBackend(args)
     assert backend.world_size == 8
     assert backend.metadata['trainable_parameters'] == backend.metadata['parameter_count'] == 8190735360
-    backend.metadata.update(experiment='WikiBigEdit CAMR paper-reference K4 150K',
+    backend.metadata.update(experiment=f'WikiBigEdit CAMR K{args.replay_k} 150K',
         lm_template='Question: ...\nAnswer:', generation='greedy KV-cache, distributed examples',
         context_truncation=False, checkpoint_retention='Keep all experiment checkpoints')
     if backend.rank:
@@ -176,7 +176,8 @@ def main():
             result = runner.run(args, driver)
             expected = opts.stop_after or len(rows)
             assert result['events'] == expected
-            trace = audit_actions(opts.output / 'actions.jsonl', expected, rows)
+            trace = audit_actions(opts.output / 'actions.jsonl', expected, rows,
+                                  max_replay=args.replay_k, max_probe=args.probe_size)
             assert trace['optimizer_steps'] == result['optimizer_steps']
             assert trace['current_fact_presentations'] == result['totals']['current_fact_presentations']
             assert trace['ignore_events'] == result['action_counts'].get('ignore', 0)

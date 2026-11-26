@@ -17,7 +17,7 @@
   },
   "training_algorithm_changed": true,
   "paper_alignment": {
-    "configuration": "K=4, P=4, alpha=0.5, rollout=4, gamma=0.95, raw reward, cost weight=0.01",
-    "ignore_mastery": "Active equivalent record, no retirement, and current answer-token NLL <= 0.25; no generation gate"
+    "configuration": "K=8, P=4, alpha=0.5, rollout=4, gamma=0.95, raw reward, cost weight=0.01",
+    "ignore_mastery": "Active equivalent record, no retirement, current answer-token NLL <= 0.25, and normalized exact match of a fresh greedy answer"
   }
 }

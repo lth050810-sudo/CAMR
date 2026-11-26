@@ -3,12 +3,11 @@
 Integration: use ``safe_query`` instead of the runner's filtered_query,
 ``choose_safe_probe_and_replay_pools`` instead of its pool helper, and
 ``strict_mastery_match`` for lossless fact identity and retirement checks.
-IGNORE itself follows the paper's active-equivalence, retirement and
-answer-NLL gates; generation-based scoring remains evaluation-only.
+IGNORE requires an active equivalent record, no triggered retirement, a low
+answer NLL, and an exact normalized greedy answer.
 
-Ambiguity is conservative exclusion, never implicit retirement. Each query
-scans only O(N) historical metadata; vector similarities are computed solely
-for hash/exact-key candidates after the existing max_candidates limit.
+Conflict checks compare active history against the current arrival. Vector
+similarities are computed for hash/exact-key candidates after shortlist limits.
 """
 
 from __future__ import annotations
@@ -58,40 +57,31 @@ def _excluded_indices(memory: FactMemory, row: Mapping[str, Any], retired_ids: S
     return excluded, replacement
 
 
+def _conflict_keys(memory: FactMemory, row: Mapping[str, Any]) -> dict:
+    slot, fact = memory._slot_key(row), memory._fact_key(row)
+    answer = strict_normalize_text(row.get("ans"))
+    keys = {}
+    if slot is not None and fact is not None:
+        keys[("metadata_slot", slot)] = (fact, answer)
+    prompt = strict_normalize_text(row.get("update"))
+    if prompt and answer:
+        keys[("model_question", prompt)] = answer
+    return keys
+
+
 def _conflict_indices(memory: FactMemory, row: Mapping[str, Any], active: Sequence[int]) -> set[int]:
-    groups: dict[tuple, tuple[set, list[int]]] = {}
-
-    def add(key: tuple, value: tuple | str, index: int | None) -> None:
-        distinct, indices = groups.setdefault(key, (set(), []))
-        distinct.add(value)
-        if index is not None:
-            indices.append(index)
-
-    # Include the current row once as a constraint, but never add it to the
-    # returned history IDs or insert it into the memory/index/vector store.
-    for index in [*active, None]:
-        current = row if index is None else memory.rows[index]
-        slot, fact = memory._slot_key(current), memory._fact_key(current)
-        answer = strict_normalize_text(current.get("ans"))
-        if slot is not None and fact is not None:
-            # Core keys use NFKC/case folding. The strict actual target must
-            # supplement them: ①/1 and US/us cannot be certified duplicates.
-            add(("metadata_slot", slot), (fact, answer), index)
-        prompt = strict_normalize_text(current.get("update"))
-        if prompt and answer:
-            # Scope/subject metadata is not passed to qa_prompt. Identical
-            # model questions with different targets remain incompatible even
-            # when metadata describes different scopes or different entities.
-            add(("model_question", prompt), answer, index)
-    return {index for distinct, indices in groups.values() if len(distinct) > 1 for index in indices}
+    current_keys = _conflict_keys(memory, row)
+    return {index for index in active
+            if any(key in current_keys and value != current_keys[key]
+                   for key, value in _conflict_keys(memory, memory.rows[index]).items())}
 
 
 def conflicting_history_ids(memory: FactMemory, row: Mapping[str, Any], retired_ids=()) -> set[str]:
-    """Find both endpoints of unresolved active-history/current conflicts.
+    """Find active history that conflicts with the current arrival.
 
 The metadata rule is same slot with different fact/strict target. The actual
 training-input rule is same normalized update with different strict answer,
-independent of scope. This does not decide that either old fact is false.
+independent of scope. Exclusion applies to this event's replay and probes.
 """
     excluded, _ = _excluded_indices(memory, row, retired_ids)
     active = [index for index in range(len(memory.rows)) if index not in excluded]
@@ -109,12 +99,7 @@ def _strict_duplicate(memory: FactMemory, old: Mapping[str, Any], row: Mapping[s
 
 
 def safe_query(memory: FactMemory, row: Mapping[str, Any], embedding: Any, retired_ids=()) -> dict[str, Any]:
-    """Core-compatible query with retirement before shortlist truncation.
-
-Reads the core's bucket/exact-key indices and stored vectors without changing
-them. Ambiguous metadata lists are uncapped and include conflicts elsewhere
-in active history, so random replay and reward probes can exclude both ends.
-"""
+    """Query active history and mark conflicts with the current arrival."""
     vector = memory._vector(embedding)
     excluded, replacement = _excluded_indices(memory, row, retired_ids)
     active = [index for index in range(len(memory.rows)) if index not in excluded]
@@ -156,7 +141,7 @@ in active history, so random replay and reward probes can exclude both ends.
         "top_similarity": candidates[0]["similarity"] if candidates else 0.0,
         "candidate_count": len(candidates), "hash_recalled_count": len(recalled),
         "fact_mode": memory.fact_mode,
-        "equivalence_method": "core_exact_keys_plus_strict_NFC_targets_and_global_prompt_compatibility",
+        "equivalence_method": "core_exact_keys_plus_strict_NFC_targets_and_event_prompt_compatibility",
         "conflicting_history_ids": sorted({_sample_id(memory.rows[index]) for index in conflicts}),
         "excluded_history_ids": sorted({_sample_id(memory.rows[index]) for index in excluded}),
     }

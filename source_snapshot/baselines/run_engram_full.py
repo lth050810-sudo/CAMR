@@ -108,7 +108,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument('--eval-batch-size', type=int, default=16)
     p.add_argument('--activation-checkpointing', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--flash-attention', action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument('--replay-k', type=int, default=4)
+    p.add_argument('--replay-k', type=int, default=8)
     p.add_argument('--add-replay-k', type=int, default=None,
                    help='Safe-history rows for ADD; defaults to --replay-k. Zero gives a current-only ADD ablation.')
     p.add_argument('--ignore-replay-k', type=int, default=None,
@@ -299,7 +299,7 @@ def choose_probe_and_replay_pools(memory, query, row, probe_rng, probe_size, ret
 
 def select_camr_replay(action, available, gate_candidates, budget, rng,
                        policy, decision, similar_k=4, uniform_fraction=0.5):
-    """Sample the paper's uniform reserve and learned MERGE targets."""
+    """Sample the uniform reserve and leave unused MERGE target slots empty."""
     if action not in {'add', 'merge', 'ignore'}:
         raise ValueError('Unsupported action')
     if budget < 0 or similar_k < 0 or not math.isfinite(uniform_fraction) or not 0 <= uniform_fraction <= 1:
@@ -314,22 +314,8 @@ def select_camr_replay(action, available, gate_candidates, budget, rng,
     eligible = [i for i, row in enumerate(gate_candidates) if str(row['sample_id']) not in selected_ids]
     chosen = policy.select_targets(decision, eligible, min(target_slots, len(eligible))) if target_slots else []
     learned = [gate_candidates[i] for i in chosen]
-    selected_ids.update(str(row['sample_id']) for row in learned)
-    missing = budget - len(uniform) - len(learned)
-    fill = []
-    if missing and len(available) <= 2 * budget:
-        pool = [row for row in available if str(row['sample_id']) not in selected_ids]
-        fill = rng.sample(pool, missing)
-    else:
-        while len(fill) < missing:
-            row = available[rng.randrange(len(available))]
-            identifier = str(row['sample_id'])
-            if identifier not in selected_ids:
-                fill.append(row)
-                selected_ids.add(identifier)
-    rows = uniform + learned + fill
-    sources = (['random_history'] * len(uniform) + ['learned_history'] * len(learned)
-               + ['random_history'] * len(fill))
+    rows = uniform + learned
+    sources = ['random_history'] * len(uniform) + ['learned_history'] * len(learned)
     return rows, sources
 
 
@@ -502,7 +488,7 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
     memory = FactMemory(dim, seed=args.seed, tables=args.hash_tables, bits=args.hash_bits,
                         max_candidates=args.max_candidates, similarity_threshold=args.similarity_threshold,
                         fact_mode=args.fact_mode)
-    policy = OnlineWriterPolicy(dim, feature_dim=8, hidden_dim=args.policy_hidden_dim,
+    policy = OnlineWriterPolicy(dim, feature_dim=7, hidden_dim=args.policy_hidden_dim,
                                 lr=args.policy_lr, gamma=args.gamma, entropy_coef=args.entropy_coef,
                                 value_coef=args.value_coef, seed=args.seed)
     replay_rng, probe_rng = random.Random(args.seed + 9001), random.Random(args.seed + 9002)
@@ -555,7 +541,7 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
         'split_audit': metadata.get('split_audit'), 'sample_ids': [r['sample_id'] for r in rows],
         'oracle_structure_access': args.fact_mode == 'structured',
         'equivalence_scope': memory.equivalence_method, 'stream_is_diagnostic': bool(args.repeat_every),
-        'mastery_metric': 'current answer-token NLL threshold only (for an active equivalent record)',
+        'mastery_metric': 'normalized exact greedy answer match and current answer-token NLL threshold',
         'ignore_effect': {
             'original': 'skip certified redundant current; train selected history',
             'disabled': 'mask IGNORE; every current enters training',
@@ -576,7 +562,8 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
         'probe_policy': 'uniform; pre-action training history only; disjoint from this event replay',
         'reward': 'current gain + retention_weight * mean probe gain '
                   '- cost_weight * logical training tokens / 128',
-        'retirement_policy': 'explicit supersedes_sample_ids only; ambiguous differing values are never auto-retired',
+        'retirement_policy': 'explicit replacement or authoritative single-valued update',
+        'conflict_policy': 'compare history with the current arrival for replay and probe eligibility',
         'budget_note': 'matched replay counts/steps do not necessarily match tokens; replicated FSDP physical tokens reported separately',
         'resumed_event_cursor': event_cursor,
         'source_sha256': source_fingerprints(),
@@ -683,18 +670,18 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
         before, probe_tokens = driver.answer_nll([row] + probes)
         allow_ignore = (args.ignore_behavior != 'disabled' and bool(query['duplicate_rows'])
                         and before[0] <= args.mastery_nll and not retired_now)
-        # Section 4.2: once an active equivalent record exists and no
-        # retirement is requested, IGNORE mastery is determined solely by
-        # the current answer-token NLL threshold. Generation is evaluation,
-        # not an additional writer-policy gate.
         mastery_prediction = None
         mastery_tokens = 0
+        if allow_ignore:
+            mastery_prediction = driver.generate([row['update']])[0]
+            allow_ignore = strict_mastery_match(mastery_prediction, row['ans'])
+            mastery_tokens = int(getattr(driver.backend, 'last_generation_stats', {}).get('logical_sequence_tokens', 0))
         allow_merge = bool(related)
         features = [query['top_similarity'], float(bool(query['duplicate_rows'])),
                     min(before[0] / 10, 2.0), min(sum(before[1:]) / max(1, len(probes)) / 10, 2.0),
                     sum(bool(item.get('ambiguous')) for item in query['candidates']) / max(1, len(query['candidates'])),
                     min(len(related) / args.max_candidates, 1.0),
-                    index / len(events), totals['optimizer_steps'] / max(1, index * args.steps_per_event)]
+                    totals['optimizer_steps'] / max(1, index * args.steps_per_event)]
         related_ids = {old['sample_id'] for old in related}
         gate_candidates = [item for item in query['candidates'] if item['row']['sample_id'] in related_ids]
         candidate_vectors = torch.stack([memory._vectors[item['memory_index']] for item in gate_candidates]) \
@@ -793,7 +780,10 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
             # Maintenance can disturb a fact that was mastered before the step.
             # Observe it without adding this current fact to the gradient batch.
             if train_stats:
-                post_ignore_mastered = after[0] <= args.mastery_nll
+                post_ignore_prediction = driver.generate([row['update']])[0]
+                mastery_tokens += int(getattr(driver.backend, 'last_generation_stats', {}).get('logical_sequence_tokens', 0))
+                post_ignore_mastered = (after[0] <= args.mastery_nll
+                                        and strict_mastery_match(post_ignore_prediction, row['ans']))
             else:
                 post_ignore_prediction, post_ignore_mastered = mastery_prediction, allow_ignore
         current_gain = before[0] - after[0]
