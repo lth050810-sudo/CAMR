@@ -160,8 +160,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.matched_random_loss and args.mode != 'random_replay':
         p.error('--matched-random-loss is only for explicitly named random-replay controls')
     if args.mode == 'random_replay' and not args.matched_random_loss:
-        if args.training_loss != 'token_mean' or args.training_views != 1 or args.history_only_loss_policy != 'follow_training_loss':
-            p.error('Standard random replay requires token_mean, one view, and follow_training_loss; use --matched-random-loss for a separate control')
+        if args.training_views != 1 or args.history_only_loss_policy != 'follow_training_loss':
+            p.error('Random replay without --matched-random-loss requires one view and follow_training_loss')
     if not math.isfinite(args.uniform_replay_fraction) or not 0 < args.uniform_replay_fraction <= 1:
         p.error('--uniform-replay-fraction must be in (0,1]')
     if args.add_replay_k is None:
@@ -455,8 +455,8 @@ def read_training_schedule(path, events, steps_per_event):
 def run(args, driver: BackendCoordinator) -> dict[str, Any]:
     """Rank-zero experiment controller; separated for meaningful CPU tests."""
     if args.mode == 'random_replay' and not args.matched_random_loss and (
-            args.training_loss != 'token_mean' or args.training_views != 1):
-        raise ValueError('Standard random replay must use ordinary answer-token CE and one view')
+            args.training_views != 1 or args.history_only_loss_policy != 'follow_training_loss'):
+        raise ValueError('Random replay without --matched-random-loss requires one view and follow_training_loss')
     for key in ('training_loss', 'training_views', 'training_view_policy', 'history_only_loss_policy'):
         actual = driver.backend.metadata.get(key)
         if actual is not None and actual != getattr(args, key):
@@ -527,6 +527,11 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
         raise ValueError('--stop-after-events must exceed the resumed event cursor')
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    baseline_objective = 'ours'
+    if args.mode == 'random_replay':
+        baseline_objective = 'standard_answer_token_ce'
+        if args.training_loss == 'role_mean':
+            baseline_objective = 'matched_role_loss_control' if args.matched_random_loss else 'explicit_role_mean'
     config.update({
         'schema_version': STATE_VERSION, 'training_method': args.parameter_mode + '_bf16_fsdp',
         'full_parameter_update': args.parameter_mode == 'full', 'base_weights_frozen': args.parameter_mode == 'lora',
@@ -548,8 +553,7 @@ def run(args, driver: BackendCoordinator) -> dict[str, Any]:
             'current_only': 'certified IGNORE trains current at full weight; no replay',
             'skip_step': 'certified IGNORE performs no optimizer step and no replay',
         }[args.ignore_behavior],
-        'baseline_objective': ('matched_role_loss_control' if args.matched_random_loss else
-                               'standard_answer_token_ce' if args.mode == 'random_replay' else 'ours'),
+        'baseline_objective': baseline_objective,
         'policy_scope': ('frozen action and exact replay IDs from reference policy; no policy learning'
                          if exact_schedule else 'online actor-critic; learned QK action representation and conditional MERGE target sampling'),
         'action_definition': (

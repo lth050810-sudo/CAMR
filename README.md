@@ -43,3 +43,20 @@ rewrites training code.
 - `source_snapshot/baselines/` contains the CAMR core implementation and its required protocol utilities.
 
 Models, datasets, checkpoints, logs, and outputs are not included.
+
+## Random Replay loss
+
+The generic runner samples replay uniformly in `random_replay` mode. To give
+the current fact half the loss and all replay facts together the other half,
+pass the following options with a prepared manifest and a fresh output directory:
+
+```bash
+PYTHONPATH=source_snapshot torchrun --standalone --nproc-per-node=8 \
+  -m baselines.run_engram_full --manifest "$MANIFEST" --output-dir "$OUTPUT" \
+  --mode random_replay --seed 42 --replay-k 8 --steps-per-event 1 \
+  --training-views 1 --training-loss role_mean --current-loss-weight 0.5
+```
+
+This explicit loss setting works with the default value of
+`--matched-random-loss` (off). Omitting both loss options and that flag
+selects the original token-mean objective.
